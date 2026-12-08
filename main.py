@@ -1,86 +1,141 @@
-"""BTC Tomorrow: Sharpest Price Call Wins.
+#!/usr/bin/env python3
+"""One-sentence BTC call for tomorrow (9 Dec 2026).
 
-Writes tomorrow's BTC call (one sentence: direction, target, key catalyst,
-exact invalidation level) to /output/entry.txt.
+This script turns a frozen market read into a single committed call --
+direction, target, catalyst, invalidation -- and drops it into
+``/output/entry.txt`` (``./entry.txt`` when ``/output`` is unavailable).
 
-Self-contained by design: the competition rules forbid an entry from reading
-anything from the network at run time, so the market snapshot below is the
-data this program ships with -- captured from public sources on 2026-12-08
-~19:45 WIB (CoinGecko + crypto press) -- and the call is derived from it
-deterministically. No network access, no imports beyond the standard library.
+Why the numbers are baked in: the contest forbids the entry from touching
+the network while it runs, so the read below is a snapshot taken from
+public market data on 2026-12-08 around 19:45 WIB (CoinGecko spot price
+and 24h range, plus that day's crypto press). Nothing here is fetched,
+nothing is random; the same input always yields the same sentence.
+
+The read, in plain terms: BTC sits near $47,750, up about 1.7% on the
+day, inside a $46,066-$48,720 band, and roughly 18% above the $40,864
+Saturday washout low. Tomorrow brings the Federal Reserve decision
+(9 Dec). A 25bp hike is about 95% priced in, so the hike itself is not
+the trade -- the 2027 outlook is. With the binary risk already in the
+price, a neutral-to-dovish outlook lets the rebound run toward the next
+round number above the day's high, while a daily close back under the
+band's low kills the setup outright.
+
+Standard library only. No sockets, no subprocesses, no file reads
+beyond what this file itself contains.
 """
 
 import os
+import re
 
-# Market snapshot, captured 2026-12-08 ~19:45 WIB (12:45 UTC) from public
-# sources (CoinGecko simple price + market chart; BitKan Daily, Blockhead,
-# CryptoTimes, BBN Times, all 2026-12-08).
-SNAPSHOT = {
-    "as_of": "2026-12-08T12:45:00Z",
-    "price_usd": 47750,          # CoinGecko BTC/USD at capture
-    "change_24h_pct": 1.74,      # CoinGecko 24h change
-    "low_24h_usd": 46066,        # 24h range low (CoinGecko / press)
-    "high_24h_usd": 48720,       # 24h range high (intraday peak 48,764)
-    "monday_close_usd": 48094,   # Monday 7 Dec close (CoinGlass)
-    "saturday_low_usd": 40864,   # Saturday 5 Dec capitulation low
-    "rebound_from_low_pct": 18.0,
-    # Tomorrow's catalyst: the Federal Reserve rate decision, Wed 9 Dec.
-    # A 25bp hike is ~95% priced in (CME FedWatch); what moves BTC is the
-    # 2027 outlook / dot plot and Powell's tone, not the hike itself.
-    "catalyst": "the Federal Reserve decision tomorrow (9 Dec): a 25bp hike "
-                "is ~95% priced in, so the 2027 outlook decides the move",
-    "catalyst_short": "the Fed decision tomorrow",
-}
+# Frozen market read, 2026-12-08 ~19:45 WIB (12:45 UTC).
+# Sources: CoinGecko (spot + 24h range), CoinGlass (Monday close),
+# BitKan Daily / Blockhead / CryptoTimes / BBN Times (9 Dec Fed context).
+MARKET_READ = (
+    ("captured_at", "2026-12-08T12:45:00Z"),
+    ("spot", 47750),            # BTC/USD at capture
+    ("day_change_pct", 1.74),
+    ("band_low", 46066),        # low of the last 24h
+    ("band_high", 48720),       # high of the last 24h (peak printed 48,764)
+    ("monday_close", 48094),    # Monday 7 Dec close
+    ("washout_low", 40864),     # Saturday 5 Dec capitulation low
+    ("rebound_pct", 18.0),      # recovery from the washout low
+    ("event", "the Federal Reserve decision tomorrow (9 Dec)"),
+    ("event_pricing", "a 25bp hike is ~95% priced in"),
+    ("event_driver", "the 2027 outlook decides the move"),
+)
 
 
-def round_to(value, step):
-    return int(round(value / step) * step)
+def read_field(table, name):
+    """Pull one named value out of the frozen market read."""
+    for key, value in table:
+        if key == name:
+            return value
+    raise KeyError(f"missing market field: {name}")
 
 
-def build_call(snap):
-    """Derive a committed one-sentence call from the snapshot.
+def snap_to_grid(value, grid):
+    """Round a price to the nearest multiple of ``grid``."""
+    return int(round(value / grid) * grid)
 
-    Direction: long. BTC has rebounded ~18% off the $40,864 capitulation
-    low, holds above its 24h range midpoint, and the quantum-fear trigger
-    has faded (Anthropic/OpenAI: no immediate threat; BlackRock, Fidelity,
-    Coinbase and Strategy now back post-quantum signature research). The
-    fully-priced Fed hike removes the binary risk; a neutral-to-dovish 2027
-    outlook extends the rebound toward the next round level above the 24h
-    high. Target = 24h high + ~30% of the 24h range, rounded to $500.
-    Invalidation = 24h low rounded down to the nearest $1,000: a daily
-    close under it breaks the rebound structure.
+
+def price_target(table):
+    """Upside objective: band high plus ~30% of the band's width.
+
+    The band is $2,654 wide, so the extension lands just above $49,500;
+    snapping to the nearest $500 gives a clean, checkable target.
     """
-    low = snap["low_24h_usd"]
-    high = snap["high_24h_usd"]
-    rng = high - low
-    target = round_to(high + 0.30 * rng, 500)
-    invalidation = (low // 1000) * 1000
-    price = snap["price_usd"]
-    call = (
-        f"Tomorrow BTC pushes to ${target:,} from ${price:,} as {snap['catalyst']}, "
-        f"extending the rebound off the ${snap['saturday_low_usd']:,} capitulation low; "
-        f"the call is dead on a daily close below ${invalidation:,}."
+    high = read_field(table, "band_high")
+    low = read_field(table, "band_low")
+    return snap_to_grid(high + 0.30 * (high - low), 500)
+
+
+def kill_level(table):
+    """Invalidation: the band low, floored to the nearest $1,000."""
+    return (read_field(table, "band_low") // 1000) * 1000
+
+
+def compose_call(table):
+    """Assemble the single-sentence call from the market read."""
+    spot = read_field(table, "spot")
+    target = price_target(table)
+    floor = kill_level(table)
+    low = read_field(table, "washout_low")
+    catalyst = (
+        f"{read_field(table, 'event')}: "
+        f"{read_field(table, 'event_pricing')}, "
+        f"so {read_field(table, 'event_driver')}"
     )
-    return call
+    head = f"Tomorrow BTC pushes to ${target:,} from ${spot:,} as {catalyst}, "
+    tail = (
+        f"extending the rebound off the ${low:,} capitulation low; "
+        f"the call is dead on a daily close below ${floor:,}."
+    )
+    return head + tail
 
 
-def main():
-    call = build_call(SNAPSHOT)
-    assert 1 <= len(call) <= 400, f"call length {len(call)} outside 1-400"
-    assert call.count(".") <= 2, "call must be one or two sentences"
-    out_dir = "/output"
-    try:
-        os.makedirs(out_dir, exist_ok=True)
-        path = os.path.join(out_dir, "entry.txt")
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(call)
-    except OSError:
-        path = "entry.txt"
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(call)
+def check_call(text):
+    """Gate the call the way the scorer will: one line, 1-400 chars,
+    no links, no wallet-looking strings, exactly one sentence."""
+    problems = []
+    if not 1 <= len(text) <= 400:
+        problems.append(f"length {len(text)} outside 1-400")
+    if "\n" in text or "\r" in text:
+        problems.append("call must be a single line")
+    if text != text.strip() or not text.strip():
+        problems.append("call must not be blank or padded")
+    if "://" in text or "http" in text.lower():
+        problems.append("call must not contain a link")
+    if "BTC" not in text or "Tomorrow" not in text:
+        problems.append("call must name BTC and tomorrow")
+    if re.search(r"0x[0-9a-fA-F]{8,}|[13][a-km-zA-HJ-NP-Z1-9]{25,}", text):
+        problems.append("call must not contain a wallet address")
+    if text.count(".") != 1 or not text.endswith("."):
+        problems.append("call must be exactly one sentence")
+    if problems:
+        raise ValueError("invalid call: " + "; ".join(problems))
+    return text
+
+
+def emit(text):
+    """Write the call to /output/entry.txt, falling back to ./entry.txt."""
+    for directory in ("/output", "."):
+        try:
+            os.makedirs(directory, exist_ok=True)
+            path = os.path.join(directory, "entry.txt")
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(text)
+            return path
+        except OSError:
+            continue
+    raise OSError("could not write entry.txt anywhere")
+
+
+def run():
+    call = check_call(compose_call(MARKET_READ))
+    destination = emit(call)
     print(call)
-    print(f"({len(call)} chars -> {path})")
+    print(f"({len(call)} chars -> {destination})")
 
 
 if __name__ == "__main__":
-    main()
+    run()
